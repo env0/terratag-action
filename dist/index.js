@@ -35453,8 +35453,15 @@ function merge(...objs) {
     if (!source || isBuffer(source)) {
       continue;
     }
-    forEach(source, assignValue);
-    if (typeof source !== "object" || isArray(source) || !Object.getOwnPropertySymbols) {
+    if (typeof source !== "object" || isArray(source)) {
+      forEach(source, assignValue);
+      continue;
+    }
+    const keys = Object.keys(source);
+    for (let j = 0, len = keys.length; j < len; j++) {
+      assignValue(source[keys[j]], keys[j]);
+    }
+    if (!Object.getOwnPropertySymbols) {
       continue;
     }
     const symbols = Object.getOwnPropertySymbols(source);
@@ -35652,8 +35659,9 @@ var toFiniteNumber = (value, defaultValue) => {
 function isSpecCompliantForm(thing) {
   return !!(thing && isFunction(thing.append) && thing[toStringTag] === "FormData" && thing[iterator]);
 }
-var toJSONObject = (obj) => {
+var toJSONObject = (obj, replacer) => {
   const visited = /* @__PURE__ */ new WeakSet();
+  const replace = isFunction(replacer) ? replacer : null;
   const visit = (source) => {
     if (isObject(source)) {
       if (visited.has(source)) {
@@ -35668,13 +35676,13 @@ var toJSONObject = (obj) => {
         if (isSet(source)) {
           target = [];
           for (const value of source) {
-            const reducedValue = visit(value);
+            const reducedValue = visit(replace ? replace(value, void 0) : value);
             !isUndefined(reducedValue) && target.push(reducedValue);
           }
         } else {
           target = isArray(source) ? [] : {};
           forEach(source, (value, key) => {
-            const reducedValue = visit(value);
+            const reducedValue = visit(replace ? replace(value, key) : value);
             !isUndefined(reducedValue) && (target[key] = reducedValue);
           });
         }
@@ -36200,20 +36208,89 @@ var AxiosHeaders_default = AxiosHeaders;
 
 // node_modules/axios/lib/core/AxiosError.js
 var REDACTED = "[REDACTED ****]";
+var AGENT_KEYS = ["httpAgent", "httpsAgent"];
+var MAX_AGENT_LABEL_LENGTH = 100;
 function hasOwnOrPrototypeToJSON(source) {
   if (utils_default.hasOwnProp(source, "toJSON")) {
     return true;
   }
+  const seen = /* @__PURE__ */ new Set([source]);
   let prototype2 = Object.getPrototypeOf(source);
-  while (prototype2 && prototype2 !== Object.prototype) {
+  while (prototype2 && prototype2 !== Object.prototype && prototype2 !== Array.prototype && !seen.has(prototype2)) {
     if (utils_default.hasOwnProp(prototype2, "toJSON")) {
       return true;
     }
+    seen.add(prototype2);
     prototype2 = Object.getPrototypeOf(prototype2);
   }
   return false;
 }
-function redactConfig(config, redactKeys) {
+function isAgentLike(value) {
+  if (!utils_default.isObject(value)) {
+    return false;
+  }
+  try {
+    return !(utils_default.isPlainObject(value) || utils_default.isArray(value) || hasOwnOrPrototypeToJSON(value) || utils_default.isDate(value) || utils_default.isRegExp(value) || utils_default.isURLSearchParams(value));
+  } catch (e) {
+    return true;
+  }
+}
+function readDataProperty(source, key, inherited) {
+  const seen = /* @__PURE__ */ new Set();
+  let target = source;
+  while (target && !seen.has(target)) {
+    seen.add(target);
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (descriptor) {
+      return "value" in descriptor ? descriptor.value : void 0;
+    }
+    if (!inherited) {
+      return void 0;
+    }
+    target = Object.getPrototypeOf(target);
+  }
+  return void 0;
+}
+function hasAgentShape(value) {
+  try {
+    return utils_default.isObject(readDataProperty(value, "sockets")) && utils_default.isObject(readDataProperty(value, "freeSockets")) && utils_default.isObject(readDataProperty(value, "requests")) && utils_default.isFunction(readDataProperty(value, "addRequest", true)) && !utils_default.isPlainObject(value) && !hasOwnOrPrototypeToJSON(value);
+  } catch (e) {
+    return false;
+  }
+}
+function agentLabel(value) {
+  let name;
+  try {
+    const ctor = value.constructor;
+    name = ctor && ctor.name;
+  } catch (e) {
+  }
+  const isUsableName = typeof name === "string" && name.length > 0 && name.length <= MAX_AGENT_LABEL_LENGTH;
+  return `[${isUsableName ? name : "Agent"}]`;
+}
+function createAgentReplacer(config) {
+  const knownAgents = /* @__PURE__ */ new Set();
+  if (utils_default.isObject(config)) {
+    for (const key of AGENT_KEYS) {
+      let descriptor;
+      try {
+        descriptor = Object.getOwnPropertyDescriptor(config, key);
+      } catch (e) {
+        continue;
+      }
+      if (descriptor && "value" in descriptor && isAgentLike(descriptor.value)) {
+        knownAgents.add(descriptor.value);
+      }
+    }
+  }
+  return (value, key) => {
+    if (utils_default.isObject(value) && (knownAgents.has(value) || AGENT_KEYS.includes(key) && isAgentLike(value) || hasAgentShape(value))) {
+      return agentLabel(value);
+    }
+    return value;
+  };
+}
+function redactConfig(config, redactKeys, replaceAgent) {
   const lowerKeys = new Set(redactKeys.map((k) => String(k).toLowerCase()));
   const seen = [];
   const visit = (source) => {
@@ -36228,7 +36305,7 @@ function redactConfig(config, redactKeys) {
     if (utils_default.isArray(source)) {
       result = [];
       source.forEach((v, i) => {
-        const reducedValue = visit(v);
+        const reducedValue = visit(replaceAgent(v, i));
         if (!utils_default.isUndefined(reducedValue)) {
           result[i] = reducedValue;
         }
@@ -36239,8 +36316,8 @@ function redactConfig(config, redactKeys) {
         return source;
       }
       result = /* @__PURE__ */ Object.create(null);
-      for (const [key, value] of Object.entries(source)) {
-        const reducedValue = lowerKeys.has(key.toLowerCase()) ? REDACTED : visit(value);
+      for (const key of Object.keys(source)) {
+        const reducedValue = lowerKeys.has(key.toLowerCase()) ? REDACTED : visit(replaceAgent(source[key], key));
         if (!utils_default.isUndefined(reducedValue)) {
           result[key] = reducedValue;
         }
@@ -36250,6 +36327,181 @@ function redactConfig(config, redactKeys) {
     return result;
   };
   return visit(config);
+}
+function isAxiosErrorLike(value) {
+  if (value instanceof AxiosError) {
+    return true;
+  }
+  if (!(value instanceof Error) && Object.prototype.toString.call(value) !== "[object Error]") {
+    return false;
+  }
+  return utils_default.hasOwnProp(value, "isAxiosError") && value.isAxiosError === true;
+}
+function isUnsafeSnapshotKey(key) {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+var MAX_SNAPSHOT_DEPTH = 100;
+function isBinarySnapshotValue(value) {
+  return utils_default.isArrayBuffer(value) || utils_default.isArrayBufferView(value) || utils_default.isBlob(value) || utils_default.isFile(value);
+}
+function createSnapshotArray(length) {
+  const array = new Array(length);
+  Object.defineProperty(array, "toJSON", { __proto__: null, value: void 0 });
+  return array;
+}
+function setSnapshotElement(array, index, value) {
+  Object.defineProperty(array, index, {
+    __proto__: null,
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true
+  });
+}
+var setValues = typeof Set !== "undefined" ? Set.prototype.values : null;
+var boxedPrimitiveValueOf = {
+  "[object Number]": Number.prototype.valueOf,
+  "[object String]": String.prototype.valueOf,
+  "[object Boolean]": Boolean.prototype.valueOf
+};
+if (utils_default.isFunction(utils_default.global.BigInt)) {
+  boxedPrimitiveValueOf["[object BigInt]"] = utils_default.global.BigInt.prototype.valueOf;
+}
+function unboxPrimitive(value) {
+  const valueOf = boxedPrimitiveValueOf[Object.prototype.toString.call(value)];
+  if (!valueOf) {
+    return void 0;
+  }
+  try {
+    return { value: valueOf.call(value) };
+  } catch (err) {
+    return void 0;
+  }
+}
+function snapshotErrorResponseValue(source, rootKey, redactKeys) {
+  const lowerKeys = new Set((redactKeys || []).map((k) => String(k).toLowerCase()));
+  const seen = /* @__PURE__ */ new Set();
+  const visit = (value, key, depth, isToJSONResult) => {
+    if (typeof value === "bigint") {
+      return value.toString();
+    }
+    if (typeof value === "function" || typeof value === "symbol") {
+      return void 0;
+    }
+    if (value === null || typeof value !== "object") {
+      return value;
+    }
+    if (depth > MAX_SNAPSHOT_DEPTH || isBinarySnapshotValue(value) || utils_default.isStream(value) || utils_default.isReadableStream(value) || isAxiosErrorLike(value) || seen.has(value)) {
+      return void 0;
+    }
+    let hook;
+    if (!isToJSONResult && hasOwnOrPrototypeToJSON(value)) {
+      try {
+        hook = value.toJSON;
+      } catch (err) {
+        return void 0;
+      }
+    }
+    if (utils_default.isFunction(hook)) {
+      let expanded;
+      try {
+        expanded = hook.call(value, key);
+      } catch (err) {
+        return void 0;
+      }
+      if (expanded !== value) {
+        seen.add(value);
+        const result2 = visit(expanded, key, depth, true);
+        seen.delete(value);
+        return result2;
+      }
+    }
+    const unboxed = unboxPrimitive(value);
+    if (unboxed) {
+      return visit(unboxed.value, key, depth, true);
+    }
+    let setIterator;
+    if (setValues && (value instanceof Set || Object.prototype.toString.call(value) === "[object Set]")) {
+      try {
+        setIterator = setValues.call(value);
+      } catch (err) {
+      }
+    }
+    seen.add(value);
+    const toElement = (element, index) => {
+      const elementKey = String(index);
+      if (lowerKeys.has(elementKey)) {
+        return REDACTED;
+      }
+      const reducedValue = visit(element, elementKey, depth + 1, false);
+      return utils_default.isUndefined(reducedValue) ? null : reducedValue;
+    };
+    let result;
+    if (setIterator) {
+      result = createSnapshotArray(0);
+      for (const element of setIterator) {
+        setSnapshotElement(result, result.length, toElement(element, result.length));
+      }
+    } else if (utils_default.isArray(value)) {
+      result = createSnapshotArray(value.length);
+      for (let i = 0; i < result.length; i++) {
+        setSnapshotElement(result, i, utils_default.hasOwnProp(value, i) ? toElement(value[i], i) : null);
+      }
+    } else {
+      result = /* @__PURE__ */ Object.create(null);
+      for (const [entryKey, nested] of Object.entries(value)) {
+        if (isUnsafeSnapshotKey(entryKey)) {
+          continue;
+        }
+        const reducedValue = lowerKeys.has(entryKey.toLowerCase()) ? REDACTED : visit(nested, entryKey, depth + 1, false);
+        if (!utils_default.isUndefined(reducedValue)) {
+          result[entryKey] = reducedValue;
+        }
+      }
+    }
+    seen.delete(value);
+    return result;
+  };
+  try {
+    return visit(source, rootKey, 0, false);
+  } catch (err) {
+    return void 0;
+  }
+}
+function serializeErrorResponse(response, redactKeys) {
+  if (!response || typeof response !== "object") {
+    return void 0;
+  }
+  const keys = utils_default.isArray(redactKeys) ? redactKeys : [];
+  const lowerKeys = new Set(keys.map((k) => String(k).toLowerCase()));
+  const snapshot = /* @__PURE__ */ Object.create(null);
+  if (utils_default.hasOwnProp(response, "status")) {
+    snapshot.status = response.status;
+  }
+  if (utils_default.hasOwnProp(response, "statusText")) {
+    snapshot.statusText = lowerKeys.has("statustext") ? REDACTED : response.statusText;
+  }
+  if (utils_default.hasOwnProp(response, "headers") && response.headers != null) {
+    if (lowerKeys.has("headers")) {
+      snapshot.headers = REDACTED;
+    } else {
+      const serializedHeaders = snapshotErrorResponseValue(response.headers, "headers", keys);
+      if (!utils_default.isUndefined(serializedHeaders)) {
+        snapshot.headers = serializedHeaders;
+      }
+    }
+  }
+  if (utils_default.hasOwnProp(response, "data")) {
+    if (lowerKeys.has("data")) {
+      snapshot.data = REDACTED;
+    } else {
+      const serializedData = snapshotErrorResponseValue(response.data, "data", keys);
+      if (!utils_default.isUndefined(serializedData)) {
+        snapshot.data = serializedData;
+      }
+    }
+  }
+  return snapshot;
 }
 function stringifySafely(value) {
   try {
@@ -36347,8 +36599,10 @@ var AxiosError = class _AxiosError extends Error {
   toJSON() {
     const config = this.config;
     const redactKeys = config && utils_default.hasOwnProp(config, "redact") ? config.redact : void 0;
-    const serializedConfig = utils_default.isArray(redactKeys) && redactKeys.length > 0 ? redactConfig(config, redactKeys) : utils_default.toJSONObject(config);
-    return {
+    const replaceAgent = createAgentReplacer(config);
+    const serializedConfig = utils_default.isArray(redactKeys) && redactKeys.length > 0 ? redactConfig(config, redactKeys, replaceAgent) : utils_default.toJSONObject(config, replaceAgent);
+    const serializeResponse = config && utils_default.hasOwnProp(config, "serializeErrorResponse") && config.serializeErrorResponse === true;
+    const json = {
       // Standard
       message: this.message,
       name: this.name,
@@ -36365,6 +36619,19 @@ var AxiosError = class _AxiosError extends Error {
       code: this.code,
       status: this.status
     };
+    if (serializeResponse) {
+      let serializedResponse;
+      try {
+        const response = this.response;
+        serializedResponse = response ? serializeErrorResponse(response, redactKeys) : void 0;
+      } catch (err) {
+        serializedResponse = void 0;
+      }
+      if (serializedResponse !== void 0) {
+        json.response = serializedResponse;
+      }
+    }
+    return json;
   }
 };
 AxiosError.ERR_BAD_OPTION_VALUE = "ERR_BAD_OPTION_VALUE";
@@ -37277,7 +37544,7 @@ var import_follow_redirects = __toESM(require_follow_redirects(), 1);
 var import_zlib = __toESM(require("zlib"), 1);
 
 // node_modules/axios/lib/env/data.js
-var VERSION = "1.22.0";
+var VERSION = "1.23.0";
 
 // node_modules/axios/lib/helpers/parseProtocol.js
 function parseProtocol(url2) {
@@ -38295,6 +38562,10 @@ var { http: httpFollow, https: httpsFollow } = import_follow_redirects.default;
 var isHttps = /https:?/;
 var kAxiosSocketListener = /* @__PURE__ */ Symbol("axios.http.socketListener");
 var kAxiosCurrentReq = /* @__PURE__ */ Symbol("axios.http.currentReq");
+var kAxiosDestroyCleanup = /* @__PURE__ */ Symbol("axios.http.destroyCleanup");
+function releaseSocketOwner() {
+  this[kAxiosCurrentReq] = null;
+}
 function handleSocketError(err) {
   const current = this[kAxiosCurrentReq];
   if (current && !current.destroyed) {
@@ -39048,6 +39319,7 @@ var http_default = isHttpAdapterSupported && function httpAdapter(config) {
     }
     let transport;
     let isNativeTransport = false;
+    let isFollowRedirectsTransport = false;
     const isHttpsRequest = isHttps.test(options.protocol);
     if (!isHttp2 && configProxy === false) {
       setDirectAgent(options, httpAgent, httpsAgent);
@@ -39132,6 +39404,7 @@ var http_default = isHttpAdapterSupported && function httpAdapter(config) {
         }
         setRedirectDefaults(options);
         transport = isHttpsRequest ? httpsFollow : httpFollow;
+        isFollowRedirectsTransport = true;
       }
     }
     if (maxBodyLength > -1) {
@@ -39178,6 +39451,18 @@ var http_default = isHttpAdapterSupported && function httpAdapter(config) {
       clearConnectPhaseTimer();
       if (req.destroyed) return;
       const streams = [res];
+      if (isFollowRedirectsTransport && rawTimeout && res.socket) {
+        const responseSocket = res.socket;
+        const onResponseTimeout = function onResponseTimeout2() {
+          if (res.complete) return;
+          abort(createTimeoutError(timeoutString));
+        };
+        responseSocket.once("timeout", onResponseTimeout);
+        const offResponseFinished = import_stream4.default.finished(res, () => {
+          offResponseFinished();
+          responseSocket.removeListener("timeout", onResponseTimeout);
+        });
+      }
       const responseLength = utils_default.toFiniteNumber(res.headers["content-length"]);
       if (onDownloadProgress || maxDownloadRate) {
         const transformStream = new AxiosTransformStream_default({
@@ -39337,12 +39622,33 @@ var http_default = isHttpAdapterSupported && function httpAdapter(config) {
       reject(AxiosError_default.from(err, null, config, req));
     });
     const boundSockets = /* @__PURE__ */ new Set();
+    const hasTimeout = Boolean(own2("timeout"));
     req.on("socket", function handleRequestSocket(socket) {
       if (typeof socket.setKeepAlive === "function") {
         socket.setKeepAlive(true, 1e3 * 60);
       }
+      if (!isNativeTransport && !isHttp2) {
+        const destroyListenersBefore = socket.listeners("timeout").filter((fn) => fn === socket.destroy).length;
+        if (socket[kAxiosDestroyCleanup]) {
+          socket.removeListener("free", socket[kAxiosDestroyCleanup]);
+        }
+        socket[kAxiosDestroyCleanup] = function cleanupDestroyListener() {
+          const destroyListenersNow = this.listeners("timeout").filter(
+            (fn) => fn === this.destroy
+          ).length;
+          if (destroyListenersNow > destroyListenersBefore) {
+            this.removeListener("timeout", this.destroy);
+          }
+          delete this[kAxiosDestroyCleanup];
+        };
+        socket.once("free", socket[kAxiosDestroyCleanup]);
+      }
+      if (isFollowRedirectsTransport && !hasTimeout && typeof socket.setTimeout === "function") {
+        socket.setTimeout(0);
+      }
       if (!socket[kAxiosSocketListener]) {
         socket.on("error", handleSocketError);
+        socket.on("free", releaseSocketOwner);
         socket[kAxiosSocketListener] = true;
       }
       socket[kAxiosCurrentReq] = req;
@@ -39378,7 +39684,7 @@ var http_default = isHttpAdapterSupported && function httpAdapter(config) {
         connectPhaseTimer = setTimeout(handleTimeout, timeout);
       }
       req.setTimeout(timeout, handleTimeout);
-    } else {
+    } else if (!isFollowRedirectsTransport) {
       req.setTimeout(0);
     }
     if (utils_default.isStream(data)) {
@@ -39559,6 +39865,7 @@ function assertParamsAcyclic(params) {
 }
 
 // node_modules/axios/lib/core/mergeConfig.js
+var { propertyIsEnumerable: propertyIsEnumerable2 } = Object.prototype;
 var headersToObject = (thing) => thing instanceof AxiosHeaders_default ? { ...thing } : thing;
 var ownEnumerableKeys = (thing) => {
   if (Object.getOwnPropertySymbols && Object.getOwnPropertyDescriptor) {
@@ -39570,6 +39877,15 @@ var ownEnumerableKeys = (thing) => {
     );
   }
   return Object.keys(thing);
+};
+var ownEnumerableKeysOfBoth = (a, b) => {
+  const keys = ownEnumerableKeys(a);
+  const keysOfB = ownEnumerableKeys(b);
+  if (keys.length === 0) return keysOfB;
+  for (let i = 0, len = keysOfB.length; i < len; i++) {
+    if (!propertyIsEnumerable2.call(a, keysOfB[i])) keys.push(keysOfB[i]);
+  }
+  return keys;
 };
 function mergeParams(a, b) {
   const pending = [];
@@ -39705,14 +40021,23 @@ var mergeMap = {
   headers: mergeHeaders
 };
 function mergeConfig(config1, config2) {
+  return mergeConfigs(config1, config2, false);
+}
+function mergeConfigWithUrl(config1, config2, url2) {
+  const config = mergeConfigs(config1, config2, true);
+  config.url = url2;
+  return config;
+}
+function mergeConfigs(config1, config2, skipUrl) {
   config1 = config1 || {};
   config2 = config2 || {};
   const config = /* @__PURE__ */ Object.create(null);
   Object.defineProperty(config, "hasOwnProperty", hasOwnPropertyDescriptor);
-  const keys = ownEnumerableKeys({ ...config1, ...config2 });
+  const keys = ownEnumerableKeysOfBoth(config1, config2);
   for (let i = 0, len = keys.length; i < len; i++) {
     const prop = keys[i];
     if (prop === "__proto__" || prop === "constructor" || prop === "prototype") continue;
+    if (skipUrl && prop === "url") continue;
     const merge2 = utils_default.hasOwnProp(mergeMap, prop) ? mergeMap[prop] : mergeDeepProperties;
     const a = utils_default.hasOwnProp(config1, prop) ? config1[prop] : void 0;
     const b = utils_default.hasOwnProp(config2, prop) ? config2[prop] : void 0;
@@ -40319,6 +40644,13 @@ var test = (fn, ...args) => {
     return false;
   }
 };
+var getMultipartBoundary = (contentType) => {
+  if (!utils_default.isString(contentType) || !/^multipart\/form-data(?:\s*;|$)/i.test(contentType.trim())) {
+    return void 0;
+  }
+  const parameters = AxiosHeaders_default.parseParameters(contentType);
+  return utils_default.hasOwnProp(parameters, "boundary") && parameters.boundary !== "" ? parameters.boundary : void 0;
+};
 var ignoreRejection = (result) => {
   try {
     if (result !== null && (typeof result === "object" || typeof result === "function")) {
@@ -40531,11 +40863,7 @@ var factory = (env) => {
         }
       }
       const formContentType = utils_default.isSpecCompliantForm(data) && AxiosHeaders_default.from(own2("headers")).getContentType();
-      let formBoundary;
-      if (utils_default.isString(formContentType) && /^multipart\/form-data(?:\s*;|$)/i.test(formContentType.trim())) {
-        const parameters = AxiosHeaders_default.parseParameters(formContentType);
-        if (utils_default.hasOwnProp(parameters, "boundary")) formBoundary = parameters.boundary;
-      }
+      const formBoundary = getMultipartBoundary(formContentType);
       if (utils_default.isSpecCompliantForm(data) && method !== "get" && method !== "head" && (hasMaxBodyLength || onUploadProgress && supportsRequestStream || formBoundary !== void 0)) {
         data = createMultipartBody(
           data,
@@ -40602,13 +40930,12 @@ var factory = (env) => {
         withCredentials = withCredentials ? "include" : "omit";
       }
       const isCredentialsSupported = isRequestSupported && "credentials" in Request.prototype;
-      if (utils_default.isFormData(data)) {
-        const contentType = headers.getContentType();
-        if (contentType && /^multipart\/form-data/i.test(contentType) && !/boundary=/i.test(contentType)) {
-          headers.delete("content-type");
-        }
+      if (utils_default.isFormData(data) && getMultipartBoundary(headers.getContentType()) === void 0) {
+        headers.delete("content-type");
       }
-      headers.set("User-Agent", "axios/" + VERSION, false);
+      if (!platform_default.hasStandardBrowserEnv && !platform_default.hasStandardBrowserWebWorkerEnv) {
+        headers.set("User-Agent", "axios/" + VERSION, false);
+      }
       const safeFetchOptions = fetchOptions == null ? fetchOptions : Object.assign(/* @__PURE__ */ Object.create(null), fetchOptions);
       if (safeFetchOptions) {
         delete safeFetchOptions.body;
@@ -40925,7 +41252,11 @@ function dispatchRequest(_config) {
   config.headers = AxiosHeaders_default.from(utils_default.getSafeProp(config, "headers"));
   config.data = transformData.call(config, config.transformRequest);
   if (["post", "put", "patch"].indexOf(config.method) !== -1) {
-    config.headers.setContentType("application/x-www-form-urlencoded", false);
+    const data = config.data;
+    config.headers.setContentType(
+      utils_default.isBlob(data) || utils_default.isFile(data) ? data.type || "application/octet-stream" : "application/x-www-form-urlencoded",
+      false
+    );
   }
   const adapter2 = adapters_default.getAdapter(config.adapter || defaults_default.adapter, config);
   assertValidRequestUrl(config, () => adapter2);
@@ -41109,12 +41440,14 @@ var Axios = class {
   }
   _request(configOrUrl, config) {
     if (typeof configOrUrl === "string") {
-      config = config || {};
-      config.url = configOrUrl;
+      config = mergeConfigWithUrl(
+        this.defaults,
+        utils_default.isObject(config) || utils_default.isFunction(config) ? config : {},
+        configOrUrl
+      );
     } else {
-      config = configOrUrl || {};
+      config = mergeConfig(this.defaults, configOrUrl || {});
     }
-    config = mergeConfig(this.defaults, config);
     const { transitional: transitional2, paramsSerializer, headers } = config;
     if (transitional2 !== void 0) {
       validator_default.assertOptions(
@@ -41157,7 +41490,8 @@ var Axios = class {
       config,
       {
         baseUrl: validators2.spelling("baseURL"),
-        withXsrfToken: validators2.spelling("withXSRFToken")
+        withXsrfToken: validators2.spelling("withXSRFToken"),
+        serializeErrorResponse: validators2.boolean
       },
       true
     );
